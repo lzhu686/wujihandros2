@@ -29,9 +29,19 @@ namespace wujihand_driver {
 
 namespace {
 
-class PHCStampSource {
+class DisciplinedRealtimeStampSource {
  public:
+  void validate_or_throw() {
+    ensure_validated();
+  }
+
+  std::string source_label() {
+    ensure_validated();
+    return source_label_;
+  }
+
   builtin_interfaces::msg::Time now_msg() {
+    ensure_validated();
     const auto stamp_ns = now_ns();
     builtin_interfaces::msg::Time msg;
     msg.sec = static_cast<int32_t>(stamp_ns / 1000000000LL);
@@ -40,10 +50,13 @@ class PHCStampSource {
   }
 
  private:
-  static constexpr clockid_t kClockFd = 3;
-
-  static clockid_t clockid_from_fd(int fd) {
-    return static_cast<clockid_t>(((~fd) << 3) | kClockFd);
+  static bool strict_enabled() {
+    if (const char* raw = std::getenv("WUJI_PTP_STRICT"); raw && *raw) {
+      const std::string value(raw);
+      return !(value == "0" || value == "false" || value == "False" || value == "FALSE" ||
+               value == "no" || value == "off");
+    }
+    return true;
   }
 
   static std::string resolve_iface() {
@@ -69,6 +82,7 @@ class PHCStampSource {
           }
         }
       }
+      return {};
     }
 
     for (int idx = 0; idx < 8; ++idx) {
@@ -80,43 +94,55 @@ class PHCStampSource {
     return {};
   }
 
-  void ensure_ready() {
-    if (clockid_ready_) {
+  void ensure_validated() {
+    if (validated_) {
       return;
     }
 
+    const auto iface = resolve_iface();
     const auto phc_path = resolve_phc_path();
-    if (!phc_path.empty()) {
-      const int fd = ::open(phc_path.c_str(), O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) {
-        fd_ = fd;
-        clockid_ = clockid_from_fd(fd);
-        clockid_ready_ = true;
-        return;
-      }
+    std::string error;
+
+    if (iface.empty()) {
+      error = "WUJI_PTP_IFACE is not set";
+    } else if (!std::filesystem::exists(std::filesystem::path("/sys/class/net") / iface)) {
+      error = "configured interface does not exist: " + iface;
+    } else if (phc_path.empty()) {
+      error = "no PHC device found for iface " + iface;
+    } else if (::access(phc_path.c_str(), R_OK) != 0) {
+      error = "configured PHC device is not readable: " + phc_path;
     }
 
-    clockid_ = CLOCK_TAI;
-    clockid_ready_ = true;
+    if (!error.empty()) {
+      if (strict_enabled()) {
+        throw std::runtime_error(
+            "PTP strict mode is enabled, but the CLOCK_REALTIME/PTP precondition is not "
+            "satisfied: " +
+            error +
+            ". Refusing to start with an unverified time path. Set WUJI_PTP_STRICT=0 only "
+            "for non-production debugging.");
+      }
+      source_label_ = "CLOCK_REALTIME (UNVERIFIED; " + error + ")";
+    } else {
+      source_label_ =
+          "CLOCK_REALTIME (phc2sys disciplined; iface=" + iface + ", phc=" + phc_path + ")";
+    }
+
+    validated_ = true;
   }
 
   int64_t now_ns() {
-    ensure_ready();
-
     timespec ts{};
-    if (::clock_gettime(clockid_, &ts) != 0) {
-      ::clock_gettime(CLOCK_REALTIME, &ts);
-    }
+    ::clock_gettime(CLOCK_REALTIME, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
   }
 
-  int fd_{-1};
-  clockid_t clockid_{CLOCK_REALTIME};
-  bool clockid_ready_{false};
+  bool validated_{false};
+  std::string source_label_{"CLOCK_REALTIME"};
 };
 
-PHCStampSource& phc_stamp_source() {
-  static PHCStampSource source;
+DisciplinedRealtimeStampSource& disciplined_realtime_stamp_source() {
+  static DisciplinedRealtimeStampSource source;
   return source;
 }
 
@@ -129,6 +155,10 @@ const std::array<std::string, WujiHandDriverNode::NUM_JOINTS> WujiHandDriverNode
     "finger4_joint4", "finger5_joint1", "finger5_joint2", "finger5_joint3", "finger5_joint4"};
 
 WujiHandDriverNode::WujiHandDriverNode() : Node("wujihand_driver"), hardware_connected_(false) {
+  disciplined_realtime_stamp_source().validate_or_throw();
+  RCLCPP_INFO(this->get_logger(), "Timestamp source: %s",
+              disciplined_realtime_stamp_source().source_label().c_str());
+
   // Declare parameters
   this->declare_parameter("serial_number", "");
   this->declare_parameter("publish_rate", 1000.0);
@@ -331,7 +361,7 @@ void WujiHandDriverNode::publish_state() {
     return;
   }
 
-  auto now = phc_stamp_source().now_msg();
+  auto now = disciplined_realtime_stamp_source().now_msg();
 
   // Get actual positions and efforts from realtime controller
   // SDK 1.4.0+: TPDO proactively reports actual positions from hardware
@@ -367,7 +397,7 @@ void WujiHandDriverNode::publish_diagnostics() {
   std::thread([this]() {
     try {
       wujihand_msgs::msg::HandDiagnostics msg;
-      msg.header.stamp = phc_stamp_source().now_msg();
+      msg.header.stamp = disciplined_realtime_stamp_source().now_msg();
       msg.handedness = handedness_;
 
       // Use mutex to ensure thread-safe hardware access
