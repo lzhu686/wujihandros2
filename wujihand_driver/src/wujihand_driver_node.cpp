@@ -73,11 +73,22 @@ class DisciplinedRealtimeStampSource {
 
     const auto iface = resolve_iface();
     if (!iface.empty()) {
-      const std::filesystem::path sys_path = std::filesystem::path("/sys/class/net") / iface / "device";
-      if (std::filesystem::exists(sys_path)) {
-        for (const auto& entry : std::filesystem::directory_iterator(sys_path)) {
+      const auto device_path = std::filesystem::path("/sys/class/net") / iface / "device";
+      const auto ptp_dir = device_path / "ptp";
+
+      if (std::filesystem::exists(ptp_dir)) {
+        for (const auto& entry : std::filesystem::directory_iterator(ptp_dir)) {
           const auto name = entry.path().filename().string();
           if (name.rfind("ptp", 0) == 0) {
+            return "/dev/" + name;
+          }
+        }
+      }
+
+      if (std::filesystem::exists(device_path)) {
+        for (const auto& entry : std::filesystem::directory_iterator(device_path)) {
+          const auto name = entry.path().filename().string();
+          if (name.rfind("ptp", 0) == 0 && name != "ptp") {
             return "/dev/" + name;
           }
         }
