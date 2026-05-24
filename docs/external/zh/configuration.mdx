@@ -85,6 +85,57 @@ ros2 run wujihand_bringup wave_demo.py --ros-args -p hand_name:=right_hand
 /right_hand/tf_static
 ```
 
+## PTP 同步时间戳 (可选)
+
+当驱动节点与其他机器上的 ROS2 节点协同工作 (多机遥操作 / 数据采集 / 模型推理) 时，
+所有发布话题上的 `header.stamp` 必须来自跨机一致的时钟源, 否则下游消费者无法将
+手部数据帧与跨机的臂、相机数据帧对齐。驱动支持把 ROS2 时间戳绑定到内核
+`CLOCK_REALTIME`, 由 PTP 服务 (`phc2sys`) 持续将其同步到网卡上的 PHC
+(PTP Hardware Clock)。
+
+驱动默认开启此模式, 启动时若检测不到本机的 PHC 就会 **立即报错退出** — 避免静默
+地把未同步的时间戳混入录制数据。单机使用且无 PTP 时, 设置 `WUJI_PTP_STRICT=0`
+即可回退到普通 `CLOCK_REALTIME`。
+
+### 环境变量
+
+| 变量 | 默认 | 用途 |
+|:-----|:-----|:-----|
+| `WUJI_PTP_STRICT` | `1` (严格) | `1` / `true` / `yes` / `on` (默认) — 要求可解析的 PHC, 找不到则抛错。`0` / `false` / `no` / `off` — 跳过 PHC 检查, 使用普通 `CLOCK_REALTIME`。 |
+| `WUJI_PTP_IFACE` | (未设) | 承载 PTP 时钟的网卡名 (例如 `eno2`, `enp3s0`)。驱动按 `/sys/class/net/<iface>/device/ptp/<ptpN>` 解析 PHC 设备。 |
+| `WUJI_PHC_DEVICE` | (未设) | 直接指定 PHC 设备路径 (例如 `/dev/ptp0`), 优先级高于 `WUJI_PTP_IFACE`。sysfs 解析失败 / 多网卡需要锁定时使用。 |
+
+若 `WUJI_PHC_DEVICE` 和 `WUJI_PTP_IFACE` 都未解析出有效路径, 驱动会从
+`/dev/ptp0` 扫到 `/dev/ptp7`, 使用第一个可读的设备。
+
+### 推荐主机配置
+
+```bash
+# 安装 PTP 服务 (linuxptp: ptp4l + phc2sys)
+sudo apt install linuxptp ethtool
+
+# 确认网卡支持硬件时间戳 (Capabilities 中需有 hardware-transmit /
+# hardware-receive / hardware-raw-clock)
+ethtool -T <iface>
+
+# 在网络中已有 grandmaster 的前提下, 启动 ptp4l (slave) + phc2sys。
+# 生产环境建议写成 systemd unit 常驻。
+sudo ptp4l -i <iface> -m -s &
+sudo phc2sys -a -r -r -m &
+
+# 验证系统时钟被同步 (偏差通常 < 1us)
+sudo phc_ctl /dev/ptp0 get
+```
+
+驱动启动时日志会打印当前时间戳来源, 例如:
+
+```text
+[INFO] Timestamp source: CLOCK_REALTIME (phc2sys disciplined; iface=eno2, phc=/dev/ptp0)
+```
+
+`WUJI_PTP_STRICT=0` 回退时标签会变成 `CLOCK_REALTIME (UNVERIFIED; <原因>)`
+或仅 `CLOCK_REALTIME`。
+
 ## 关节标识
 
 灵巧手共有 20 个关节（5 根手指 × 4 个关节/手指）。

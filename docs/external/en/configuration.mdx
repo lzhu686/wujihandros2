@@ -85,6 +85,60 @@ After launch, each hand has its own topic namespace:
 /right_hand/tf_static
 ```
 
+## PTP-Disciplined Timestamps (Optional)
+
+When the driver runs alongside other ROS2 nodes on different machines (multi-machine
+teleoperation, data recording, model inference), the `header.stamp` on every
+published topic must come from a clock source that all machines agree on, otherwise
+downstream consumers cannot correlate hand frames with arm / camera frames across
+hosts. The driver supports binding ROS2 timestamps to the kernel's
+`CLOCK_REALTIME`, which a PTP daemon (`phc2sys`) keeps disciplined against a PHC
+(PTP Hardware Clock) on the NIC.
+
+By default the driver enables this mode and **fails fast at startup** if PTP is
+not detectable on the host — this prevents silently shipping unsynchronized
+timestamps into a recording. For single-machine setups without PTP, set
+`WUJI_PTP_STRICT=0` to fall back to plain `CLOCK_REALTIME`.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|:---------|:--------|:--------|
+| `WUJI_PTP_STRICT` | `1` (strict) | `1` / `true` / `yes` / `on` (default) — require a resolvable PHC, throw on startup if absent. `0` / `false` / `no` / `off` — skip the PHC check and stamp with plain `CLOCK_REALTIME`. |
+| `WUJI_PTP_IFACE` | (unset) | NIC name carrying the PTP-synchronized PHC, e.g. `eno2`, `enp3s0`. The driver resolves `/sys/class/net/<iface>/device/ptp/<ptpN>` to locate the PHC device. |
+| `WUJI_PHC_DEVICE` | (unset) | Direct path override (e.g. `/dev/ptp0`). Takes precedence over `WUJI_PTP_IFACE`. Use when sysfs lookup fails or you have multiple NICs and want to pin a specific PHC. |
+
+If neither `WUJI_PHC_DEVICE` nor `WUJI_PTP_IFACE` resolves a path, the driver
+scans `/dev/ptp0` through `/dev/ptp7` and uses the first readable one.
+
+### Recommended host setup
+
+```bash
+# Install PTP services (linuxptp package: ptp4l + phc2sys)
+sudo apt install linuxptp ethtool
+
+# Confirm the NIC has hardware timestamping (look for hardware-transmit /
+# hardware-receive / hardware-raw-clock under Capabilities)
+ethtool -T <iface>
+
+# Run ptp4l (slave) + phc2sys against the grandmaster on your network.
+# Both daemons should be left running (systemd unit files recommended).
+sudo ptp4l -i <iface> -m -s &
+sudo phc2sys -a -r -r -m &
+
+# Verify the system clock is being disciplined (offset typically < 1us)
+sudo phc_ctl /dev/ptp0 get
+```
+
+When the driver starts, the log prints the active timestamp source. Example:
+
+```text
+[INFO] Timestamp source: CLOCK_REALTIME (phc2sys disciplined; iface=eno2, phc=/dev/ptp0)
+```
+
+In `WUJI_PTP_STRICT=0` fallback the label becomes
+`CLOCK_REALTIME (UNVERIFIED; <reason>)` or just `CLOCK_REALTIME`.
+
 ## Joint Identification
 
 The dexterous hand has 20 joints (5 fingers × 4 joints per finger).
